@@ -43,7 +43,7 @@ public class ReadingRepository {
                         + "C.red_code, C.dly_pack, C.wlk_ord, C.tariff as cst_trf, C.cntr_dmnd, "
                         + "R.rdng_date, R.prv_date, R.mtr_seq, R.mtr_type, R.mtr_nbr, "
                         + "R.rdn, R.prv_rdn, R.units, R.m_factor, R.computed_chg, R.rate, "
-                        + "C.cus_cat, C.gst_apl, C.inst_id, C.tot_sec_dep "
+                        + "C.cus_cat, C.gst_apl, C.inst_id, C.tot_sec_dep, C.net_type "
                         + "from rdngs R, customer C "
                         + "where R.added_blcy = ? and R.acc_nbr = C.acc_nbr and C.area_cd = ? "
                         + "order by C.red_code, C.dly_pack, C.wlk_ord",
@@ -68,7 +68,15 @@ public class ReadingRepository {
                     java.sql.Date prvDate = rs.getDate("prv_date");
                     row.setPrvDate(prvDate == null ? null : prvDate.toLocalDate());
                     row.setMtrSeq(rs.getInt("mtr_seq"));
-                    row.setMtrType(rs.getString("mtr_type"));
+                    // mtr_type is a fixed-width CHAR column - Informix's JDBC
+                    // driver returns it padded with trailing spaces (confirmed
+                    // against the real data: "KWP   ", not "KWP"), unlike
+                    // Delphi's data access layer, which trimmed this
+                    // automatically. Without trimming here, every exact
+                    // "KWP".equals(...) check in BillCalculationService fails
+                    // and the whole meter-reading section is silently skipped.
+                    String mtrType = rs.getString("mtr_type");
+                    row.setMtrType(mtrType == null ? null : mtrType.trim());
                     row.setMtrNbr(rs.getString("mtr_nbr"));
                     row.setRdn(rs.getInt("rdn"));
                     row.setPrvRdn(rs.getInt("prv_rdn"));
@@ -80,6 +88,8 @@ public class ReadingRepository {
                     row.setGstApl(rs.getString("gst_apl"));
                     row.setInstId(rs.getString("inst_id"));
                     row.setTotSecDep(rs.getBigDecimal("tot_sec_dep"));
+                    String netType = rs.getString("net_type");
+                    row.setNetType(netType == null ? null : netType.trim());
                     return row;
                 },
                 billCycleText, areaCode);

@@ -37,6 +37,43 @@ public class ReferenceDataRepository {
         return result.isEmpty() ? "" : result.get(0);
     }
 
+    /** True if this account has a row in the netmeter table at all, regardless of its content. */
+    public boolean hasNetMeterRecord(String accNbr) {
+        Integer count = jdbcTemplate.queryForObject(
+                "select count(*) from netmeter where acc_nbr = ?", Integer.class, accNbr);
+        return count != null && count > 0;
+    }
+
+    /**
+     * netmeter.added_blcy - the bill cycle an account's net metering scheme
+     * actually starts from. Confirmed from madam's corrected .NET code
+     * (BillPrintDataSetBuilder's hasNetMeter check): a customer can have
+     * customer.net_type already set, with this cycle's meter-2 readings
+     * already in rdngs, before their net metering scheme has actually
+     * started - net metering must not be shown, and no export page added,
+     * until the current bill cycle reaches this value. Null if the account
+     * has no netmeter row at all, or added_blcy is blank (meaning no start
+     * cycle restriction).
+     */
+    public Integer getNetMeterStartCycle(String accNbr) {
+        List<String> result = jdbcTemplate.query(
+                "select added_blcy from netmeter where acc_nbr = ?",
+                (rs, rowNum) -> rs.getString("added_blcy"),
+                accNbr);
+        if (result.isEmpty()) {
+            return null;
+        }
+        String startCycle = result.get(0);
+        if (startCycle == null || startCycle.isBlank()) {
+            return null;
+        }
+        try {
+            return Integer.valueOf(startCycle.trim());
+        } catch (NumberFormatException e) {
+            return null;
+        }
+    }
+
     /**
      * BillPrint.pas, Get_Tax_Inv (line 434).
      *

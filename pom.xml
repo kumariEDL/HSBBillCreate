@@ -65,6 +65,22 @@
             <artifactId>spring-boot-starter-test</artifactId>
             <scope>test</scope>
         </dependency>
+
+        <!-- Informix JDBC driver - the same jar WildFly's own "com.informix" module uses
+             (D:\...\wildfly-35.0.1.Final\modules\...\com\informix\main\), installed into the
+             local Maven repo since IBM doesn't publish it to Maven Central. Needed because this
+             app now connects to the database directly (spring.datasource.url), not through a
+             WildFly-managed resource, so the driver must be bundled in the app itself. -->
+        <dependency>
+            <groupId>com.ibm.informix</groupId>
+            <artifactId>jdbc</artifactId>
+            <version>4.50.4.1</version>
+        </dependency>
+        <dependency>
+            <groupId>com.ibm.informix</groupId>
+            <artifactId>bson</artifactId>
+            <version>3.8.0</version>
+        </dependency>
     </dependencies>
 
     <build>

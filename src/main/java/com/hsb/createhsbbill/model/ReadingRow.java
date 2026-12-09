@@ -59,6 +59,7 @@ public class ReadingRow {
     private String instId;
     private BigDecimal totSecDep;
     private String invoiceNo;       // only populated in "interactive" mode
+    private String netType;         // C.net_type: "0"=normal, "1"=Net Metering, "2"=Net Accounting, "3"=Net Plus, "4"=own tariff description already says so
 
     public String getAccNbr() {
         return accNbr;
@@ -266,5 +267,13 @@ public class ReadingRow {
 
     public void setInvoiceNo(String invoiceNo) {
         this.invoiceNo = invoiceNo;
+    }
+
+    public String getNetType() {
+        return netType;
+    }
+
+    public void setNetType(String netType) {
+        this.netType = netType;
     }
 }

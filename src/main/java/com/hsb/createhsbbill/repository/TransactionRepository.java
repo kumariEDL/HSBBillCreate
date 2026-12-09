@@ -57,35 +57,46 @@ public class TransactionRepository {
         // date column (no time part), so it is read as a date and placed
         // at the start of that day for a consistent LocalDateTime type.
 
-        // Pass 1 (line 1964): transac rows with a non-zero amount.
+        // Pass 1 (line 1964): transac rows with a non-zero amount. txn_dtime is occasionally
+        // blank in the real data (seen 2026-11-17) - treated as "no date" rather than crashing,
+        // the same way BillCalculationService's print loop already handles a null tranDate.
         rows.addAll(jdbcTemplate.query(
                 "select txn_type, txn_amt, amt_stat, txn_dtime from transac "
                         + "where acc_nbr = ? and proc_blcy = ? and txn_amt > 0",
-                (rs, rowNum) -> new TransactionRow(
-                        accNbr,
-                        billCycle,
-                        rs.getString("txn_type"),
-                        seekDesc.apply(rs.getString("txn_type")),
-                        rs.getDouble("txn_amt"),
-                        rs.getString("amt_stat"),
-                        rs.getTimestamp("txn_dtime").toLocalDateTime()),
+                (rs, rowNum) -> {
+                    java.sql.Timestamp dtime = rs.getTimestamp("txn_dtime");
+                    return new TransactionRow(
+                            accNbr,
+                            billCycle,
+                            rs.getString("txn_type"),
+                            seekDesc.apply(rs.getString("txn_type")),
+                            rs.getDouble("txn_amt"),
+                            rs.getString("amt_stat"),
+                            dtime == null ? null : dtime.toLocalDateTime());
+                },
                 accNbr, billCycleText));
 
-        // Pass 2 (line 1998): payment rows, always described as "Payment".
+        // Pass 2 (line 1998): payment rows, always described as "Payment". Same blank-date
+        // safety as above, for actl_pay_date.
         rows.addAll(jdbcTemplate.query(
                 "select paid_amt, actl_pay_date from payment where acc_nbr = ? and pro_blcy = ?",
-                (rs, rowNum) -> new TransactionRow(
-                        accNbr,
-                        billCycle,
-                        "PAYM",
-                        "Payment",
-                        rs.getDouble("paid_amt"),
-                        "-1",
-                        rs.getDate("actl_pay_date").toLocalDate().atStartOfDay()),
+                (rs, rowNum) -> {
+                    java.sql.Date payDate = rs.getDate("actl_pay_date");
+                    return new TransactionRow(
+                            accNbr,
+                            billCycle,
+                            "PAYM",
+                            "Payment",
+                            rs.getDouble("paid_amt"),
+                            "-1",
+                            payDate == null ? null : payDate.toLocalDate().atStartOfDay());
+                },
                 accNbr, billCycle));
 
-        // OpenTxnData (line 2036): "order by tran_date"
-        rows.sort(Comparator.comparing(TransactionRow::getTranDate));
+        // OpenTxnData (line 2036): "order by tran_date" - rows with no date sort last,
+        // rather than crashing the whole sort.
+        rows.sort(Comparator.comparing(TransactionRow::getTranDate,
+                Comparator.nullsLast(Comparator.naturalOrder())));
         return rows;
     }
 }

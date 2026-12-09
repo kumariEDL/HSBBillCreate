@@ -41,6 +41,13 @@ public class BillContext {
 
     // ----- reset at the start of EACH account -----
     private String oldAccNbr = "";     // Old_Accnbr
+    // True unless the account has a netmeter record whose added_blcy (start
+    // cycle) is still in the future relative to this bill cycle - confirmed
+    // from madam's corrected .NET code (hasNetMeter). A customer's net_type
+    // can already be set, with meter-2 readings already in rdngs, before
+    // their scheme has actually started; until then they must be billed as
+    // an ordinary customer (no net-metering labels, no extra export page).
+    private boolean netMeterActive = true;
     private String invoiceNbr = "";    // Invoice_Nbr - this account's invoice number
     private BigDecimal bfBal = BigDecimal.ZERO;      // Bf_Bal
     private BigDecimal fixedChg = BigDecimal.ZERO;   // Fixed_Chg
@@ -183,6 +190,14 @@ public class BillContext {
 
     public void setOldAccNbr(String oldAccNbr) {
         this.oldAccNbr = oldAccNbr;
+    }
+
+    public boolean isNetMeterActive() {
+        return netMeterActive;
+    }
+
+    public void setNetMeterActive(boolean netMeterActive) {
+        this.netMeterActive = netMeterActive;
     }
 
     public String getInvoiceNbr() {

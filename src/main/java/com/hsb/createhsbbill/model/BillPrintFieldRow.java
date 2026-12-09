@@ -51,6 +51,15 @@ public class BillPrintFieldRow {
     private BigDecimal flotVal;
     private LocalDate dateVal;
 
+    // Print/regenerate audit - same value on every row for one account (this table is one row
+    // per printable field, not one row per account, so these are deliberately denormalized).
+    // occurance starts at 1 the first time an account's bill data is generated, and goes up by
+    // 1 each time it is individually regenerated afterwards (madam's reprint-audit request).
+    private Integer occurance;
+    private String printUser;
+    private LocalDate printDate;
+    private String printTime;
+
     public BillPrintFieldRow() {
         // Spring/Jackson need an empty constructor to build this object
         // from JSON, and JdbcTemplate code below fills it in field by field.
@@ -182,5 +191,37 @@ public class BillPrintFieldRow {
 
     public void setDateVal(LocalDate dateVal) {
         this.dateVal = dateVal;
+    }
+
+    public Integer getOccurance() {
+        return occurance;
+    }
+
+    public void setOccurance(Integer occurance) {
+        this.occurance = occurance;
+    }
+
+    public String getPrintUser() {
+        return printUser;
+    }
+
+    public void setPrintUser(String printUser) {
+        this.printUser = printUser;
+    }
+
+    public LocalDate getPrintDate() {
+        return printDate;
+    }
+
+    public void setPrintDate(LocalDate printDate) {
+        this.printDate = printDate;
+    }
+
+    public String getPrintTime() {
+        return printTime;
+    }
+
+    public void setPrintTime(String printTime) {
+        this.printTime = printTime;
     }
 }

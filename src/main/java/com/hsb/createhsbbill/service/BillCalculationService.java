@@ -3,6 +3,7 @@ package com.hsb.createhsbbill.service;
 import com.hsb.createhsbbill.model.*;
 import com.hsb.createhsbbill.repository.*;
 import com.hsb.createhsbbill.util.BillDateUtils;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Service;
 
 import java.math.BigDecimal;
@@ -29,7 +30,10 @@ import java.util.*;
 @Service
 public class BillCalculationService {
 
-    private static final String REPORT_TYPE = "Priyanka"; // kept exactly as the original used it
+    // Written into every row's report_type column. Was hardcoded as "Priyanka" (the original
+    // Delphi program's own value) - now a config value (application.properties:
+    // createhsbbill.report-type), so it can be changed again later without a code change.
+    private final String reportType;
 
     private final ReadingRepository readingRepository;
     private final ReferenceDataRepository referenceDataRepository;
@@ -39,11 +43,13 @@ public class BillCalculationService {
     public BillCalculationService(ReadingRepository readingRepository,
                                    ReferenceDataRepository referenceDataRepository,
                                    TransactionRepository transactionRepository,
-                                   TariffRepository tariffRepository) {
+                                   TariffRepository tariffRepository,
+                                   @Value("${createhsbbill.report-type}") String reportType) {
         this.readingRepository = readingRepository;
         this.referenceDataRepository = referenceDataRepository;
         this.transactionRepository = transactionRepository;
         this.tariffRepository = tariffRepository;
+        this.reportType = reportType;
     }
 
     /**
@@ -53,8 +59,29 @@ public class BillCalculationService {
      * bill_pint_from_table once per sheet (fsHsb86.pas, PrintMnthlBills,
      * lines 607-696).
      */
-    public List<BillPrintFieldRow> generateBill(String areaCode, int billCycle) {
+    public List<BillPrintFieldRow> generateBill(String areaCode, int billCycle, String printedBy) {
+        return generateBill(areaCode, billCycle, null, null, 1, printedBy);
+    }
+
+    /**
+     * Same calculation, limited to one account, reusing its existing invoice number instead
+     * of generating a new one from this run's position - used when regenerating a single
+     * account's bill without reprocessing (and renumbering) the rest of the area. The caller
+     * is responsible for reading the account's current invoice number (and current occurance,
+     * already incremented by one for this call) out of the table before deleting its old rows,
+     * and passing both back in here.
+     */
+    public List<BillPrintFieldRow> generateBillForAccount(String areaCode, int billCycle, String onlyAccNbr,
+                                                           String invoiceNbr, int occurance, String printedBy) {
+        return generateBill(areaCode, billCycle, onlyAccNbr, invoiceNbr, occurance, printedBy);
+    }
+
+    private List<BillPrintFieldRow> generateBill(String areaCode, int billCycle, String onlyAccNbr,
+                                                  String invoiceNbrOverride, int occurance, String printedBy) {
         List<ReadingRow> allReadings = readingRepository.loadReadings(areaCode, billCycle);
+        if (onlyAccNbr != null) {
+            allReadings = allReadings.stream().filter(r -> onlyAccNbr.equals(r.getAccNbr())).toList();
+        }
         if (allReadings.isEmpty()) {
             return List.of();
         }
@@ -106,23 +133,75 @@ public class BillCalculationService {
         List<BillPrintFieldRow> allRows = new ArrayList<>();
         for (int accIndex = 0; accIndex < accList.size(); accIndex++) {
             String accNbr = accList.get(accIndex);
+            try {
+                allRows.addAll(generateBillForOneAccount(ctx, areaCode, billCycle, invoiceNbrOverride,
+                        readingsByAccount, sheetsPerAcc, accList, accIndex, accNbr, stopChqAccounts));
+            } catch (Exception e) {
+                // No per-account error handling existed before this - one bad account's exception
+                // used to abort the whole area's run with zero indication of which account or why
+                // (confirmed: this call has no try/catch anywhere else, and this app's own logs
+                // don't reach the console or server.log in this WildFly deployment, so the UI only
+                // ever showed a bare 500 with no detail at all). Wrapping with the account number
+                // at least makes the real cause visible in the job's errorMessage.
+                throw new IllegalStateException(
+                        "Failed to generate bill for account " + accNbr + " (area " + areaCode
+                                + ", cycle " + billCycle + "): " + e, e);
+            }
+        }
+
+        // Print/regenerate audit - same value on every row of this run (madam's reprint-audit
+        // request; see BillPrintFieldRow for why this is denormalized across every field row).
+        LocalDate today = LocalDate.now();
+        String nowTime = java.time.LocalTime.now().format(java.time.format.DateTimeFormatter.ofPattern("HH:mm:ss"));
+        for (BillPrintFieldRow row : allRows) {
+            row.setOccurance(occurance);
+            row.setPrintUser(printedBy);
+            row.setPrintDate(today);
+            row.setPrintTime(nowTime);
+        }
+
+        return allRows;
+    }
+
+    private List<BillPrintFieldRow> generateBillForOneAccount(BillContext ctx, String areaCode, int billCycle,
+            String invoiceNbrOverride, Map<String, List<ReadingRow>> readingsByAccount, List<Integer> sheetsPerAcc,
+            List<String> accList, int accIndex, String accNbr, Set<String> stopChqAccounts) {
+            List<BillPrintFieldRow> allRows = new ArrayList<>();
             List<ReadingRow> accountReadings = readingsByAccount.get(accNbr);
             int sheetsForThisAccount = sheetsPerAcc.get(accIndex);
+
+            // Net metering can be registered (customer.net_type set, meter-2
+            // readings already in rdngs) before its scheme has actually
+            // started - confirmed from madam's corrected .NET code
+            // (hasNetMeter). Until the start cycle (netmeter.added_blcy)
+            // arrives, the account must be billed as an ordinary customer:
+            // no net-metering labels, and the second meter's readings must
+            // not create an extra export page.
+            boolean netMeterActive = true;
+            if (referenceDataRepository.hasNetMeterRecord(accNbr)) {
+                Integer startCycle = referenceDataRepository.getNetMeterStartCycle(accNbr);
+                netMeterActive = startCycle == null || startCycle <= billCycle;
+            }
 
             // one meter-set's readings per page (mtr_seq = 1, 2, 3...)
             Map<Integer, List<ReadingRow>> byMtrSeq = new TreeMap<>();
             for (ReadingRow r : accountReadings) {
+                if (!netMeterActive && r.getMtrSeq() != null && r.getMtrSeq() > 1) {
+                    continue;
+                }
                 byMtrSeq.computeIfAbsent(r.getMtrSeq(), k -> new ArrayList<>()).add(r);
             }
 
             // per-account state, reset before the first page (IniPrintVal, lines 576-593)
             MonthlyTotals monTot = referenceDataRepository.openMonTot(accNbr, billCycle);
             applyMonthlyTotals(ctx, monTot);
+            ctx.setNetMeterActive(netMeterActive);
             ctx.setOldAccNbr(referenceDataRepository.getOldAccNbr(accNbr));
             ctx.setMaxCrdtDate(referenceDataRepository.getMaxCrdtDate(billCycle, areaCode));
             List<TransactionRow> txns = transactionRepository.loadTransactionsAndPayments(
                     accNbr, billCycle, referenceDataRepository::seekDesc);
-            ctx.setInvoiceNbr(generateInvoiceNbr(areaCode, billCycle, accIndex));
+            ctx.setInvoiceNbr(invoiceNbrOverride != null ? invoiceNbrOverride
+                    : generateInvoiceNbr(areaCode, billCycle, accIndex));
             ctx.setTxnCounter(0);
             ctx.setTxnDate("");
 
@@ -139,14 +218,12 @@ public class BillCalculationService {
             }
 
             // WritetoBillFormat (lines 592-593, 1636-1637): first/last audit record
-            String first = accList.get(0);
             referenceDataRepository.writetoBillFormat(
                     accIndex == 0 ? "0" : "1", areaCode, billCycle, accNbr, ctx.getInvoiceNbr(),
                     accountReadings.get(0).getRedCode(), accountReadings.get(0).getDlyPack(),
                     "R", "AUTO", "", "A", String.valueOf(ctx.getCmdBillFormat()));
-        }
 
-        return allRows;
+            return allRows;
     }
 
     private void applyMonthlyTotals(BillContext ctx, MonthlyTotals m) {
@@ -220,7 +297,11 @@ public class BillCalculationService {
         // the real data (getOldAccNbr), not a fixed setting.
         add(rows, accNbr, billCycle, pageNo, "2.1", 268, 715, "Arial Black", "9", "Regular", "C",
                 accNbr, 0, null, null);
-        add(rows, accNbr, billCycle, pageNo, "2.2", 465, 700, "Courier New", "10", "Regular", "F", "",
+        // Security deposit position: moved from (465,700) to (525,705) -
+        // confirmed against real printed bills (area48cycle455prt_bak) and now
+        // independently confirmed by madam's corrected .NET code
+        // (EmitHeader: AddFloat(..., "2.20", 525, 705, ..., tot_sec_dep)).
+        add(rows, accNbr, billCycle, pageNo, "2.2", 525, 705, "Courier New", "10", "Regular", "F", "",
                 0, base.getTotSecDep(), null);
         boolean hasOldAccNbr = ctx.getOldAccNbr() != null && !ctx.getOldAccNbr().isEmpty();
         if (hasOldAccNbr) {
@@ -231,8 +312,71 @@ public class BillCalculationService {
         // ----- lines 805-819: credit date, tariff description, contracted demand -----
         add(rows, accNbr, billCycle, pageNo, "2.3", 125, 680, "Courier New", "8", "Regular", "D", "",
                 0, null, ctx.getMaxCrdtDate());
+
+        // Net metering (madam, 2026-11): customer.net_type picks which label
+        // shows at (250,680) - the slot tariff description used to sit in.
+        // Confirmed directly against real printed bills (area48cycle455prt_bak)
+        // for net_type 1/2/3; net_type "0" (normal customers) and "4" (whose
+        // own tariff description already reads "Net Plus Plus") get no extra
+        // label here at all. isImportPage follows mtr_seq, since net metering
+        // customers get one page for the import meter and one for the export
+        // meter - confirmed the same way.
+        String netType = base.getNetType();
+        // Also requires ctx.isNetMeterActive() - a customer can have net_type
+        // already set before their net metering scheme's start cycle has
+        // actually arrived (confirmed from madam's corrected .NET code); see
+        // where netMeterActive is computed in generateBill's per-account loop.
+        boolean hasNetType = netType != null && !netType.isEmpty() && !"0".equals(netType)
+                && ctx.isNetMeterActive();
+        boolean isImportPage = ctx.getMtrSeq() == 1;
+        // IMPORT/EXPORT prints on every account's meter page, not just net metering ones -
+        // confirmed against a real standard-tariff bill (account 6670700067, no net type at all).
+        add(rows, accNbr, billCycle, pageNo, "2.3", 300, 660, "Courier New", "8", "Regular", "C",
+                isImportPage ? "IMPORT" : "EXPORT", 0, null, null);
+        if (hasNetType) {
+            String netLabel = switch (netType) {
+                case "1" -> "Net Metering";
+                case "2" -> "Net Accounting";
+                case "3" -> "Net Plus";
+                default -> null;
+            };
+            if (netLabel != null) {
+                add(rows, accNbr, billCycle, pageNo, "2.3", 250, 680, "Courier New", "8", "Regular", "C",
+                        netLabel, 0, null, null);
+            }
+            if (!isImportPage) {
+                String cfLabel = switch (netType) {
+                    case "1" -> "C/F Units";
+                    case "2" -> "Net Export";
+                    default -> null;
+                };
+                if (cfLabel != null) {
+                    add(rows, accNbr, billCycle, pageNo, "2.3", 414, 628, "Courier New", "8", "Regular", "C",
+                            cfLabel, 0, null, null);
+                }
+                if ("1".equals(netType)) {
+                    // C/F Units numeric value: confirmed from madam's corrected
+                    // .NET code - always a flat 0. This shares its pixel spot
+                    // (425,589) with the KWD meter's normal rate cell below, so
+                    // that cell is suppressed instead of being overwritten -
+                    // see suppressExportMeterRate below.
+                    add(rows, accNbr, billCycle, pageNo, "2.3", 425, 589, "Courier New", "10", "Regular", "F",
+                            "", 0, BigDecimal.ZERO, null);
+                }
+            }
+        }
+        // Net Metering (net_type "1") export page only: the KWD meter's rate
+        // and amount would otherwise land on the same pixel spot as the C/F
+        // Units value just added above, and the KWP meter's rate/amount are
+        // forced to 0 there too - confirmed from madam's corrected .NET code
+        // (EmitMeterBlock's specialExport branch: RemoveRows for KWD's 425/465
+        // at column 589, SetFloatRows 0 for KWP's 425/465 at column 606).
+        boolean suppressExportMeterRate = hasNetType && "1".equals(netType) && !isImportPage;
+
+        // Tariff description moves to (250,687) - confirmed against the real
+        // table; (250,680) is now the net-type label's spot above.
         String tariffDesc = referenceDataRepository.findTariffDesc(base.getCstTrf());
-        add(rows, accNbr, billCycle, pageNo, "2.3", 250, 680, "Courier New", "8", "Regular", "C",
+        add(rows, accNbr, billCycle, pageNo, "2.3", 250, 687, "Courier New", "8", "Regular", "C",
                 tariffDesc, 0, null, null);
         ctx.setLastTariff(base.getCstTrf());
         add(rows, accNbr, billCycle, pageNo, "2.3", 465, 680, "Courier New", "8", "Regular", "F", "",
@@ -243,6 +387,19 @@ public class BillCalculationService {
                 0, null, base.getRdngDate());
         add(rows, accNbr, billCycle, pageNo, "3.1", 200, 635, "Courier New", "8", "Regular", "D", "",
                 0, null, base.getPrvDate());
+        // "B/F" label: only for Net Metering (net_type "1"), only on the export page -
+        // confirmed against real printed bills; Net Accounting/Net Plus don't carry
+        // units forward this way (they settle in money, not units).
+        if (hasNetType && "1".equals(netType) && !isImportPage) {
+            add(rows, accNbr, billCycle, pageNo, "3.1", 110, 642, "Courier New", "8", "Regular", "C",
+                    "B/F", 0, null, null);
+            // B/F numeric value: confirmed from madam's corrected .NET code -
+            // always a flat 0 (AddInt(..., "3.30", 110, 589, 10, 0)). Stored
+            // at the same logical (110,589) ebill-api's PdfBillService.writeInt
+            // already has a dedicated override for, drawing it at (125,589).
+            add(rows, accNbr, billCycle, pageNo, "3.3", 110, 589, "Courier New", "10", "Regular", "N",
+                    "", 0, null, null);
+        }
 
         // ----- lines 834-1063: KWP / KWD / KWO / KVA meter sections -----
         BigDecimal tmpKwoRateForGst = null;
@@ -274,25 +431,31 @@ public class BillCalculationService {
                     "C", meter.getMtrNbr(), 0, null, null);
 
             if (!"KVA".equals(mtrType)) {
-                add(rows, accNbr, billCycle, pageNo, paragraph, 260, baseRow - 17, "Courier New", "10",
+                add(rows, accNbr, billCycle, pageNo, paragraph, 260, baseRow - 7, "Courier New", "10",
                         "Regular", "N", "", meter.getRdn(), null, null);
-                add(rows, accNbr, billCycle, pageNo, paragraph, 270, baseRow - 17, "Courier New", "10",
+                add(rows, accNbr, billCycle, pageNo, paragraph, 270, baseRow - 7, "Courier New", "10",
                         "Regular", "N", "", meter.getPrvRdn(), null, null);
             }
-            add(rows, accNbr, billCycle, pageNo, paragraph, 275, baseRow - 17, "Courier New", "10",
+            add(rows, accNbr, billCycle, pageNo, paragraph, 275, baseRow - 7, "Courier New", "10",
                     "Regular", "N", "", meter.getUnits(), null, null);
-            add(rows, accNbr, billCycle, pageNo, paragraph, 345, baseRow - 17, "Courier New", "10",
+            add(rows, accNbr, billCycle, pageNo, paragraph, 345, baseRow - 7, "Courier New", "10",
                     "Regular", "F", "", 0,
                     meter.getMFactor() == null ? null : BigDecimal.valueOf(meter.getMFactor()), null);
 
             if ("B".equals(meter.getCusCat())) {
                 BigDecimal rate = tariffRepository.getCurrTariffRate(
                         ctx.getTrifDate(), meter.getCusCat(), meter.getCstTrf(), meter.getMtrType());
-                add(rows, accNbr, billCycle, pageNo, paragraph, 425, baseRow - 17, "Courier New", "10",
-                        "Regular", "F", "", 0, rate, null);
-                add(rows, accNbr, billCycle, pageNo, paragraph, 465, baseRow - 17, "Courier New", "10",
-                        "Regular", "F", "", 0,
-                        meter.getComputedChg() == null ? null : BigDecimal.valueOf(meter.getComputedChg()), null);
+                boolean suppressKwdHere = suppressExportMeterRate && "KWD".equals(mtrType);
+                boolean zeroKwpHere = suppressExportMeterRate && "KWP".equals(mtrType);
+                if (!suppressKwdHere) {
+                    add(rows, accNbr, billCycle, pageNo, paragraph, 425, baseRow - 7, "Courier New", "10",
+                            "Regular", "F", "", 0, zeroKwpHere ? BigDecimal.ZERO : rate, null);
+                    add(rows, accNbr, billCycle, pageNo, paragraph, 465, baseRow - 7, "Courier New", "10",
+                            "Regular", "F", "", 0,
+                            zeroKwpHere ? BigDecimal.ZERO
+                                    : (meter.getComputedChg() == null ? null : BigDecimal.valueOf(meter.getComputedChg())),
+                            null);
+                }
                 switch (mtrType) {
                     case "KWP" -> ctx.setKwpRate(rate);
                     case "KWD" -> ctx.setKwdRate(rate);
@@ -313,15 +476,17 @@ public class BillCalculationService {
         // ----- lines 1152-1174: 3-month average consumption per meter type -----
         for (String mtrType : List.of("KWP", "KWD", "KWO", "KVA")) {
             BigDecimal avg3 = referenceDataRepository.genMtrAvgs(base.getInstId(), mtrType, ctx.getMtrSeq());
-            add(rows, accNbr, billCycle, pageNo, "3.91", 200, 530 - (5 * indexOf(mtrType)), "Courier New",
+            add(rows, accNbr, billCycle, pageNo, "3.91", 200, 530 - (15 * indexOf(mtrType)), "Courier New",
                     "8", "Regular", "C", mtrType.toLowerCase() + " avg" + String.format("%8.2f", avg3), 0,
                     null, null);
         }
 
-        // ----- lines 1066, 1080-1093: fixed charge + fuel adjustment charge (last page only) -----
+        // ----- lines 1066, 1080-1093: fixed charge + fuel adjustment charge (last page only,
+        // except net metering/accounting import+export accounts - confirmed against real printed
+        // bills that both pages show the real charges, never "Do not Write") -----
         BigDecimal fixedChg = tariffRepository.getFixedChg(ctx.getTrifDate(), base.getCusCat(), base.getCstTrf());
         ctx.setFixedChg(fixedChg);
-        if (isLastPageForAccount) {
+        if (isLastPageForAccount || hasNetType) {
             if (ctx.getCmdBillFormat() == 0) {
                 boolean noFixedCharge = List.of("RL0", "RL1", "DM1").contains(base.getCstTrf());
                 if (noFixedCharge) {
@@ -366,10 +531,52 @@ public class BillCalculationService {
         // ----- lines 1177-1204: total this cycle, printed date, concession block -----
         add(rows, accNbr, billCycle, pageNo, "3.91", 532, 490, "Courier New", "10", "Regular", "F", "",
                 0, ctx.getTotAmt(), null);
+        // SSC Levy - same mon_tot.tot_gst value already shown elsewhere, just with its own label
+        // here, repeated on every page. Shown for every account, not just net metering ones -
+        // confirmed against a real standard-tariff bill (account 6670700067, no net type at all).
+        add(rows, accNbr, billCycle, pageNo, "3.91", 400, 505, "Courier New", "8", "Regular", "C",
+                "SSC Levy", 0, null, null);
+        add(rows, accNbr, billCycle, pageNo, "3.91", 532, 505, "Courier New", "10", "Regular", "F", "",
+                0, ctx.getTotGst(), null);
+        if (hasNetType) {
+            // Rebate label only - the amount and "Cr" still need madam's formula
+            // (netmtcons.rbt_chg is never populated, confirmed against 199 real
+            // accounts across two areas - not a data gap, a genuine open question).
+            // Shown only on the import page, only for net_type 1/2 - Net Plus
+            // prints a blank row here on real bills, so nothing is added for it.
+            if (isImportPage) {
+                String rebateLabel = switch (netType) {
+                    case "1" -> "Net Metering Rebate";
+                    case "2" -> "Net Accounting Rebate";
+                    default -> null;
+                };
+                if (rebateLabel != null) {
+                    add(rows, accNbr, billCycle, pageNo, "3.91", 400, 521, "Courier New", "8", "Regular", "C",
+                            rebateLabel, 0, null, null);
+                    // Rebate amount: confirmed from madam's corrected .NET code
+                    // (BillPrintDataSetBuilder.NetRebate) - it is simply the
+                    // import meter's own KWD (day) reading's computed_chg,
+                    // reused as-is, not a separate calculation. "Cr" is
+                    // always shown next to it, unconditionally.
+                    BigDecimal rebateAmt = pageReadings.stream()
+                            .filter(r -> "KWD".equals(r.getMtrType()))
+                            .findFirst()
+                            .map(ReadingRow::getComputedChg)
+                            .filter(java.util.Objects::nonNull)
+                            .map(BigDecimal::valueOf)
+                            .orElse(BigDecimal.ZERO);
+                    add(rows, accNbr, billCycle, pageNo, "3.91", 532, 521, "Courier New", "10", "Regular", "F", "",
+                            0, rebateAmt, null);
+                    add(rows, accNbr, billCycle, pageNo, "3.91", 540, 521, "Courier New", "8", "Regular", "C",
+                            "Cr", 0, null, null);
+                }
+            }
+        }
         add(rows, accNbr, billCycle, pageNo, "3.9", 42, 502, "Courier New", "8", "Regular", "C",
                 "This Invoice Printed ", 0, null, null);
         add(rows, accNbr, billCycle, pageNo, "3.9", 100, 490, "Courier New", "8", "Regular", "C",
-                "on  " + LocalDate.now(), 0, null, null);
+                "on  " + LocalDate.now().format(java.time.format.DateTimeFormatter.ofPattern("dd/MM/yyyy")),
+                0, null, null);
         if ("O".equals(base.getCusCat())) {
             int concessionBlk = referenceDataRepository.getConcessionBlk(accNbr);
             add(rows, accNbr, billCycle, pageNo, "3.92", 120, 1418, "Courier New", "8", "Regular", "C",
@@ -421,7 +628,29 @@ public class BillCalculationService {
             }
             ctx.setTxnCounter(ctx.getTxnCounter() + 1);
         }
-        if (pageNo == 1) {
+        if (pageNo == 1 && hasNetType) {
+            // Net metering: one "Charge for this month" line using mon_tot.tot_amt
+            // directly, replacing both the "last month" charge line and the
+            // VAT/tax-for-last-month line below - confirmed against real printed
+            // bills (no "last month" wording appears anywhere for these accounts,
+            // and the running total at col 400 only balances if txnTot starts
+            // from tot_amt here, not tot_amt-tot_gst).
+            if (ctx.getTxnCounter() < ctx.getMaxTxnLines()) {
+                txnTot = ctx.getTotAmt();
+            }
+            add(rows, accNbr, billCycle, pageNo, "4.0", 115, 400, "Courier New", "8", "Regular", "C",
+                    "Charge for this month", 0, null, null);
+            add(rows, accNbr, billCycle, pageNo, "4.0", 357, 400, "Courier New", "8", "Regular", "F", "",
+                    0, txnTot, null);
+            txnTot = txnTot.add(ctx.getBfBal());
+            add(rows, accNbr, billCycle, pageNo, "4.0", 532, 400, "Courier New", "8", "Regular", "F", "",
+                    0, txnTot.abs(), null);
+            if (txnTot.signum() < 0) {
+                add(rows, accNbr, billCycle, pageNo, "4.0", 532, 400, "Courier New", "8", "Regular", "C",
+                        "Cr", 0, null, null);
+            }
+            ctx.setTxnCounter(ctx.getTxnCounter() + 1);
+        } else if (pageNo == 1) {
             if (ctx.getTxnCounter() < ctx.getMaxTxnLines()) {
                 txnTot = ctx.getTotAmt().subtract(ctx.getTotGst());
             }
@@ -567,7 +796,7 @@ public class BillCalculationService {
                       String dataType, String charVal, int intVal, BigDecimal flotVal, LocalDate dateVal) {
         BillPrintFieldRow row = new BillPrintFieldRow();
         row.setAccNbr(accNbr);
-        row.setReportType(REPORT_TYPE);
+        row.setReportType(reportType);
         row.setBillCycle(billCycle);
         row.setAttriName1("");
         row.setPageNo(pageNo);

@@ -42,3 +42,9 @@ target/
 # OS-generated files
 .DS_Store
 Thumbs.db
+
+# Local-only artifacts - not part of the project, don't belong in git.
+*.exe
+*-BACKUP.csv
+ebill sending new app/
+run-wildfly*.bat
