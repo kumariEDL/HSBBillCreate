@@ -1,11 +1,10 @@
-# The real database connection - set directly here (not via WildFly's named
-# resources), so this app can be deployed just by dropping the .war file,
-# with no server-side setup needed first. Logs in as appadm3, which has
-# permission to create the per-cycle bill tables (hsbadm, used elsewhere in
-# this project, does not).
-spring.datasource.url=jdbc:informix-sqli://10.128.32.50:1526/billhsbhq:INFORMIXSERVER=stgbulkinfdb1
-spring.datasource.username=appadm3
-spring.datasource.password=appadm3
+# Copy this file to application.properties and fill in the real values -
+# application.properties itself is gitignored because it holds the real
+# database username/password for this environment.
+
+spring.datasource.url=jdbc:informix-sqli://HOST:PORT/DATABASE:INFORMIXSERVER=SERVER_NAME
+spring.datasource.username=CHANGE_ME
+spring.datasource.password=CHANGE_ME
 spring.datasource.driver-class-name=com.informix.jdbc.IfxDriver
 
 server.port=8080

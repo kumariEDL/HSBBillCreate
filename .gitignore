@@ -48,3 +48,7 @@ Thumbs.db
 *-BACKUP.csv
 ebill sending new app/
 run-wildfly*.bat
+
+# Contains the real database username/password for this environment - never commit this.
+# Copy application.properties.example to application.properties and fill in real values.
+src/main/resources/application.properties
